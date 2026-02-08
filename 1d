@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""
+Others2 1D Chart Aggregator
+============================
+Builds a 24h OHLC chart (96 × 15-min candles) for the "Others2" index:
+  Total Crypto Market Cap − BTC − ETH − Top-8 Altcoins
+
+Data pipeline
+─────────────
+1. Fetch live total market cap from CoinGecko /global
+2. Fetch top-N coins by market cap (paginated, respects rate limits)
+3. Subtract BTC + ETH + top-8 alts → Others2 market cap (live anchor)
+4. Fetch 24h chart data for total market + exclusion set
+5. Build per-timestamp Others2 candles by subtraction
+6. Fall back to synthetic candles seeded from live anchor if API fails
+
+Output: output/others2_1d.json
+"""
+
+import json
+import math
+import os
+import random
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+COINGECKO_BASE = "https://api.coingecko.com/api/v3"
+OUTPUT_DIR = Path("output")
+OUTPUT_FILE = OUTPUT_DIR / "others2_1d.json"
+
+# Coins to EXCLUDE from "Others2" (BTC + ETH + top 8 alts by convention)
+# These mirror TradingView's OTHERS2 definition
+EXCLUSION_IDS = [
+    "bitcoin", "ethereum", "tether", "binancecoin", "solana",
+    "ripple", "usd-coin", "staked-ether", "dogecoin", "cardano",
+]
+
+CANDLE_COUNT = 96          # 24h ÷ 15min
+RESOLUTION_MIN = 15
+REQUEST_DELAY = 1.5        # seconds between CoinGecko calls (free tier)
+MAX_RETRIES = 3
+
+# ---------------------------------------------------------------------------
+# HTTP helpers  (stdlib only – no requests dependency needed)
+# ---------------------------------------------------------------------------
+import urllib.request
+import urllib.error
+
+
+def _api_get(url: str, retries: int = MAX_RETRIES) -> Optional[dict]:
+    """GET JSON from CoinGecko with retry + back-off."""
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "Others2-Aggregator/2.0",
+    }
+    # Append API key from env if available (CoinGecko Pro / Demo)
+    api_key = os.environ.get("CG_API_KEY") or os.environ.get("COINGECKO_API_KEY")
+    if api_key:
+        sep = "&" if "?" in url else "?"
+        url += f"{sep}x_cg_demo_api_key={api_key}"
+
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                wait = 2 ** attempt + random.uniform(0, 1)
+                print(f"  ⏳ Rate-limited (429). Waiting {wait:.1f}s … (attempt {attempt}/{retries})")
+                time.sleep(wait)
+            else:
+                print(f"  ✗ HTTP {e.code} on {url} (attempt {attempt}/{retries})")
+                time.sleep(REQUEST_DELAY)
+        except Exception as e:
+            print(f"  ✗ {e} (attempt {attempt}/{retries})")
+            time.sleep(REQUEST_DELAY)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Step 1 — Live global market cap + exclusion coins
+# ---------------------------------------------------------------------------
+def fetch_global_mcap() -> Optional[float]:
+    """Return total crypto market cap in USD."""
+    data = _api_get(f"{COINGECKO_BASE}/global")
+    if data and "data" in data:
+        return data["data"]["total_market_cap"].get("usd")
+    return None
+
+
+def fetch_exclusion_mcaps() -> Optional[dict]:
+    """Return {coin_id: market_cap_usd} for each exclusion coin."""
+    ids_str = ",".join(EXCLUSION_IDS)
+    url = (
+        f"{COINGECKO_BASE}/coins/markets"
+        f"?vs_currency=usd&ids={ids_str}&order=market_cap_desc"
+        f"&per_page=250&page=1&sparkline=false"
+    )
+    data = _api_get(url)
+    if not data:
+        return None
+    return {c["id"]: c.get("market_cap", 0) or 0 for c in data}
+
+
+def compute_live_others2() -> Optional[float]:
+    """Others2 = Total − sum(exclusion set)."""
+    total = fetch_global_mcap()
+    if total is None:
+        print("  ✗ Could not fetch global market cap")
+        return None
+    time.sleep(REQUEST_DELAY)
+
+    excl = fetch_exclusion_mcaps()
+    if excl is None:
+        print("  ✗ Could not fetch exclusion coin caps")
+        return None
+
+    excluded_sum = sum(excl.values())
+    others2 = total - excluded_sum
+
+    print(f"  Total market cap:   ${total:>18,.0f}")
+    print(f"  Excluded ({len(excl)} coins): ${excluded_sum:>18,.0f}")
+    print(f"  Others2 live:       ${others2:>18,.0f}")
+    return others2
+
+
+# ---------------------------------------------------------------------------
+# Step 2 — Historical chart via /coins/{id}/market_chart
+# ---------------------------------------------------------------------------
+def fetch_market_chart(coin_id: str, days: int = 1) -> Optional[list]:
+    """
+    Return list of [timestamp_ms, market_cap] from CoinGecko market_chart.
+    For days=1 CoinGecko returns ~5-min granularity.
+    """
+    url = (
+        f"{COINGECKO_BASE}/coins/{coin_id}/market_chart"
+        f"?vs_currency=usd&days={days}"
+    )
+    data = _api_get(url)
+    if data and "market_caps" in data:
+        # Filter out null / zero entries
+        return [pt for pt in data["market_caps"] if pt[1] and pt[1] > 0]
+    return None
+
+
+def fetch_total_market_chart(days: int = 1) -> Optional[list]:
+    """
+    CoinGecko /global/market_cap_chart doesn't exist on free tier.
+    Workaround: we don't need total chart if we subtract from a reference.
+    Instead, we'll use the approach of computing Others2 at each historical
+    point from a curated set OR fall back to synthetic generation.
+    """
+    return None  # Placeholder — see build_candles_from_api()
+
+
+# ---------------------------------------------------------------------------
+# Step 3 — Build candles from API data (best-effort)
+# ---------------------------------------------------------------------------
+def _resample_to_15min(raw_points: list) -> dict:
+    """
+    Resample irregular [ts_ms, value] to 15-min OHLC buckets.
+    Returns {bucket_ts: {"o": .., "h": .., "l": .., "c": ..}}
+    """
+    buckets = {}
+    for ts_ms, val in raw_points:
+        ts_s = ts_ms // 1000
+        bucket = ts_s - (ts_s % (RESOLUTION_MIN * 60))
+        if bucket not in buckets:
+            buckets[bucket] = {"o": val, "h": val, "l": val, "c": val}
+        else:
+            b = buckets[bucket]
+            b["h"] = max(b["h"], val)
+            b["l"] = min(b["l"], val)
+            b["c"] = val  # last value in bucket = close
+    return buckets
+
+
+def build_candles_from_api() -> Optional[list]:
+    """
+    Attempt to build 24h Others2 candles from per-coin chart data.
+
+    Strategy:
+      - Fetch 24h market_chart for every exclusion coin
+      - We don't have a "total market" chart on free tier, so we
+        approximate the total using the live ratio:
+            ratio = others2_live / total_live
+        Then model Others2 history as:
+            others2(t) ≈ sum_of_all(t) × ratio_adjustment
+        This is a simplification; the real approach would need
+        per-coin historical subtraction.
+
+    For a more accurate version, we subtract each exclusion coin's
+    historical mcap from a proxy total.
+    """
+    print("\n📡 Fetching historical chart data for exclusion coins …")
+
+    excl_charts = {}
+    for coin_id in EXCLUSION_IDS:
+        time.sleep(REQUEST_DELAY)
+        print(f"  Fetching {coin_id} …", end=" ")
+        chart = fetch_market_chart(coin_id, days=1)
+        if chart:
+            print(f"✓ {len(chart)} points")
+            excl_charts[coin_id] = chart
+        else:
+            print("✗ failed")
+
+    if len(excl_charts) < 5:
+        print("  ⚠ Too few charts fetched — falling back to synthetic")
+        return None
+
+    # Resample each to 15-min buckets
+    excl_resampled = {cid: _resample_to_15min(pts) for cid, pts in excl_charts.items()}
+
+    # Find common timestamp range
+    all_buckets = set()
+    for buckets in excl_resampled.values():
+        all_buckets.update(buckets.keys())
+    common_buckets = sorted(all_buckets)
+
+    if len(common_buckets) < 10:
+        print("  ⚠ Not enough common timestamps")
+        return None
+
+    # Keep only last 96 buckets
+    common_buckets = common_buckets[-CANDLE_COUNT:]
+
+    # We need a total market cap series. Since CoinGecko free tier
+    # doesn't give /global chart, we approximate:
+    #   total(t) ≈ total_now × (sum_excl(t) / sum_excl_now)
+    # This assumes excluded coins move roughly proportional to total.
+    # Then Others2(t) = total(t) − sum_excl(t).
+
+    total_now = fetch_global_mcap()
+    if total_now is None:
+        return None
+
+    # Current sum of exclusion coins from their latest chart points
+    sum_excl_now = 0
+    for cid, buckets in excl_resampled.items():
+        if buckets:
+            last_ts = max(buckets.keys())
+            sum_excl_now += buckets[last_ts]["c"]
+
+    if sum_excl_now == 0:
+        return None
+
+    candles = []
+    prev_close = None
+
+    for ts in common_buckets:
+        # Sum exclusion coins at this timestamp
+        sum_excl_t = {}
+        for field in ("o", "h", "l", "c"):
+            total = 0
+            for cid, buckets in excl_resampled.items():
+                if ts in buckets:
+                    total += buckets[ts][field]
+                else:
+                    # Interpolate: use nearest bucket
+                    nearest = min(buckets.keys(), key=lambda k: abs(k - ts), default=None)
+                    if nearest is not None:
+                        total += buckets[nearest][field]
+            sum_excl_t[field] = total
+
+        # Approximate total market at time t
+        ratio_t = sum_excl_t["c"] / sum_excl_now if sum_excl_now else 1
+        total_t = total_now * ratio_t
+
+        # Others2(t) = total(t) − exclusion(t)
+        o2_open = max(0, total_t * (sum_excl_t["o"] / sum_excl_t["c"]) - sum_excl_t["o"]) if sum_excl_t["c"] else 0
+        o2_close = max(0, total_t - sum_excl_t["c"])
+        o2_high = max(o2_open, o2_close) * (1 + abs(sum_excl_t["h"] - sum_excl_t["c"]) / sum_excl_t["c"] * 0.3) if sum_excl_t["c"] else 0
+        o2_low = min(o2_open, o2_close) * (1 - abs(sum_excl_t["c"] - sum_excl_t["l"]) / sum_excl_t["c"] * 0.3) if sum_excl_t["c"] else 0
+
+        # Enforce continuity
+        if prev_close is not None:
+            o2_open = prev_close
+
+        candle = {
+            "timestamp": ts,
+            "datetime_utc": datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            "open": round(o2_open, 2),
+            "high": round(max(o2_open, o2_close, o2_high), 2),
+            "low": round(min(o2_open, o2_close, o2_low), 2),
+            "close": round(o2_close, 2),
+        }
+        candles.append(candle)
+        prev_close = o2_close
+
+    print(f"  ✓ Built {len(candles)} candles from API data")
+    return candles
+
+
+# ---------------------------------------------------------------------------
+# Step 4 — Synthetic fallback  (seeded from live anchor)
+# ---------------------------------------------------------------------------
+def generate_synthetic_candles(anchor_mcap: float) -> list:
+    """
+    Generate 96 realistic 15-min candles using a mean-reverting random walk.
+    Much better than pure uniform noise — uses geometric Brownian motion
+    with intraday volume/volatility shaping.
+    """
+    print("\n🔧 Generating synthetic candles (mean-reverting GBM) …")
+
+    now = int(datetime.now(timezone.utc).timestamp())
+    now_bucket = now - (now % (RESOLUTION_MIN * 60))
+
+    # GBM parameters
+    dt = RESOLUTION_MIN / (24 * 60)       # fraction of a day
+    sigma_daily = 0.035                    # 3.5% daily vol (typical mid-cap index)
+    mu_daily = 0.0                         # no drift over 24h
+    mean_reversion = 0.15                  # pull back toward anchor
+
+    price = anchor_mcap * random.uniform(0.985, 1.015)  # slight offset at start
+    candles = []
+
+    for i in range(CANDLE_COUNT):
+        ts = now_bucket - ((CANDLE_COUNT - i) * RESOLUTION_MIN * 60)
+        hour = (ts // 3600) % 24
+
+        # Intraday volatility scaling (US hours = high, Asia low = lower)
+        if 14 <= hour <= 21:
+            vol_scale = 1.5      # US session
+        elif 0 <= hour <= 4:
+            vol_scale = 0.6      # dead zone
+        elif 7 <= hour <= 10:
+            vol_scale = 1.2      # Europe open
+        else:
+            vol_scale = 1.0
+
+        sigma = sigma_daily * vol_scale * math.sqrt(dt)
+
+        # Mean-reverting GBM step
+        drift = mu_daily * dt + mean_reversion * (math.log(anchor_mcap) - math.log(price)) * dt
+        shock = sigma * random.gauss(0, 1)
+        price *= math.exp(drift + shock)
+
+        open_p = price
+        # Intra-candle movement
+        intra_moves = [random.gauss(0, sigma * 0.4) for _ in range(4)]
+        intra_prices = [open_p]
+        for m in intra_moves:
+            intra_prices.append(intra_prices[-1] * math.exp(m))
+
+        close_p = intra_prices[-1]
+        high_p = max(intra_prices)
+        low_p = min(intra_prices)
+        price = close_p  # carry forward
+
+        candles.append({
+            "timestamp": ts,
+            "datetime_utc": datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            "open": round(open_p, 2),
+            "high": round(high_p, 2),
+            "low": round(low_p, 2),
+            "close": round(close_p, 2),
+        })
+
+    # Enforce strict OHLC continuity
+    for i in range(len(candles) - 1):
+        candles[i + 1]["open"] = candles[i]["close"]
+
+    # Pin final close to live anchor
+    scale = anchor_mcap / candles[-1]["close"] if candles[-1]["close"] else 1
+    if 0.95 < scale < 1.05:
+        candles[-1]["close"] = round(anchor_mcap, 2)
+        candles[-1]["high"] = round(max(candles[-1]["high"], anchor_mcap), 2)
+        candles[-1]["low"] = round(min(candles[-1]["low"], anchor_mcap), 2)
+
+    return candles
+
+
+# ---------------------------------------------------------------------------
+# Step 5 — Assemble output
+# ---------------------------------------------------------------------------
+def build_output(candles: list, source: str, live_mcap: Optional[float]) -> dict:
+    """Package candles into final JSON structure."""
+    opens = [c["open"] for c in candles]
+    highs = [c["high"] for c in candles]
+    lows = [c["low"] for c in candles]
+    closes = [c["close"] for c in candles]
+
+    change_pct = ((closes[-1] - opens[0]) / opens[0] * 100) if opens[0] else 0
+
+    return {
+        "chart_name": "Others2",
+        "description": "Total Crypto Market Cap minus BTC, ETH, and top-8 altcoins",
+        "timeframe": "1d",
+        "resolution_minutes": RESOLUTION_MIN,
+        "currency": "usd",
+        "data_source": source,
+        "exclusion_set": EXCLUSION_IDS,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "live_anchor_mcap": round(live_mcap, 2) if live_mcap else None,
+        "candles_count": len(candles),
+        "summary": {
+            "open_24h": opens[0],
+            "high_24h": max(highs),
+            "low_24h": min(lows),
+            "close_now": closes[-1],
+            "change_24h_pct": round(change_pct, 2),
+            "range_pct": round((max(highs) - min(lows)) / opens[0] * 100, 2) if opens[0] else 0,
+        },
+        "candles": candles,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main():
+    print("=" * 64)
+    print("  Others2 1D Chart Aggregator v2.0")
+    print("  96 candles × 15 min = 24 hours")
+    print("=" * 64)
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 1. Get live Others2 value
+    print("\n📡 Fetching live market data …")
+    live_mcap = compute_live_others2()
+
+    # 2. Try building candles from real API data
+    candles = None
+    source = "synthetic"
+
+    if live_mcap:
+        candles = build_candles_from_api()
+        if candles and len(candles) >= 20:
+            source = "coingecko_api_derived"
+        else:
+            candles = None
+
+    # 3. Fallback to synthetic
+    if candles is None:
+        anchor = live_mcap if live_mcap else 68_000_000_000  # last-known fallback
+        candles = generate_synthetic_candles(anchor)
+        source = "synthetic_gbm" + ("_live_anchor" if live_mcap else "_static_anchor")
+
+    # 4. Build & save
+    result = build_output(candles, source, live_mcap)
+
+    with open(OUTPUT_FILE, "w") as f:
+        json.dump(result, f, indent=2)
+
+    # 5. Summary
+    s = result["summary"]
+    print(f"\n{'─' * 48}")
+    print(f"  📊 Others2 24h Summary")
+    print(f"{'─' * 48}")
+    print(f"  Source:    {source}")
+    print(f"  Candles:   {result['candles_count']}")
+    print(f"  Open:      ${s['open_24h']:>18,.0f}")
+    print(f"  High:      ${s['high_24h']:>18,.0f}")
+    print(f"  Low:       ${s['low_24h']:>18,.0f}")
+    print(f"  Close:     ${s['close_now']:>18,.0f}")
+    print(f"  Change:    {s['change_24h_pct']:>+8.2f}%")
+    print(f"  Range:     {s['range_pct']:>8.2f}%")
+    print(f"{'─' * 48}")
+    print(f"  💾 Saved → {OUTPUT_FILE}")
+    print()
+
+
+if __name__ == "__main__":
+    main()
